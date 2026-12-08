@@ -5,6 +5,7 @@ let executionStopped = false;
 // Constants
 const NOTIFICATION_ICON = chrome.runtime.getURL('src/icons/duolingo128.png');
 
+const CONTENT_SCRIPT_REQUEST_TIMEOUT_MS = 30000;
 const DEFAULT_EXECUTION_DELAY_SECONDS = 2;
 const MIN_EXECUTION_DELAY_SECONDS = 1;
 const MAX_EXECUTION_DELAY_SECONDS = 10;
@@ -33,7 +34,7 @@ async function isJWTValid(jwt) {
         }
         
         // Test token with a simple API call
-        const testResult = await duolingoFetchViaContentScript(
+        const testResult = await duolingoFetchViaPage(
             `https://www.duolingo.com/2017-06-30/users/${payload.sub}?fields=id`,
             "GET",
             {
@@ -847,7 +848,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // Execute the Duolingo function in the background
         Duolingo(lessons, jwt, enableBonus)
             .then(totalXP => {
-                console.log(`Duolingo execution completed with ${totalXP} XP`);
+                if (totalXP > 0) {
+                    console.log(`Duolingo execution completed with ${totalXP} XP`);
+                } else {
+                    console.warn('Duolingo execution ended with 0 XP; check the preceding API error');
+                }
                 isExecutionRunning = false;
                 // Clear execution state
                 chrome.storage.local.remove('executionState');
@@ -877,70 +882,93 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 });
 
-async function duolingoFetchViaContentScript(url, method, headers, body) {
-    // Prioritize content script for reliable communication
+async function duolingoFetchViaPage(url, method, headers, body) {
     return new Promise((resolve) => {
         chrome.tabs.query({ url: "*://www.duolingo.com/*" }, (tabs) => {
-            if (tabs.length > 0) {
-                // We have a Duolingo tab, use content script
-                const tabId = tabs[0].id;
-                let settled = false;
-                const settle = (result) => {
-                    if (!settled) {
-                        settled = true;
-                        resolve(result);
-                    }
-                };
-                
-                const timeout = setTimeout(() => {
-                    console.log('Content script timeout');
-                    settle({ ok: false, error: "Content script timeout" });
-                }, 10000); // 10 seconds timeout
+            const tabId = tabs[0]?.id;
+            if (tabId === undefined) {
+                resolve({ ok: false, error: "No Duolingo tab found" });
+                return;
+            }
 
-                const payload = {
-                    action: "duolingo_api",
+            const endpoint = new URL(url).pathname
+                .replace(/\/users\/[^/]+/, '/users/:id')
+                .replace(/\/sessions\/[^/]+$/, '/sessions/:id');
+            let settled = false;
+            let timeout;
+            const settle = (result) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timeout);
+                resolve(result);
+            };
+
+            timeout = setTimeout(() => {
+                console.warn(`[Duolingo API] ${method} ${endpoint} timed out after ${CONTENT_SCRIPT_REQUEST_TIMEOUT_MS}ms`);
+                settle({ ok: false, error: `Request timeout: ${method} ${endpoint}` });
+            }, CONTENT_SCRIPT_REQUEST_TIMEOUT_MS);
+
+            console.log(`[Duolingo API] ${method} ${endpoint} started in page context`);
+            chrome.scripting.executeScript({
+                target: { tabId },
+                world: "MAIN",
+                func: async (request) => {
+                    const controller = new AbortController();
+                    const abortTimer = setTimeout(() => controller.abort(), request.timeoutMs);
+                    try {
+                        const response = await fetch(request.url, {
+                            method: request.method,
+                            headers: request.headers,
+                            body: request.body === undefined ? undefined : JSON.stringify(request.body),
+                            credentials: "include",
+                            signal: controller.signal
+                        });
+                        return {
+                            ok: response.ok,
+                            status: response.status,
+                            headers: Array.from(response.headers.entries()),
+                            body: await response.text()
+                        };
+                    } catch (error) {
+                        return {
+                            ok: false,
+                            error: error.name === "AbortError"
+                                ? "Request timed out"
+                                : `${error.name}: ${error.message}`
+                        };
+                    } finally {
+                        clearTimeout(abortTimer);
+                    }
+                },
+                args: [{
                     url,
                     method,
                     headers,
-                    body
-                };
+                    body,
+                    timeoutMs: CONTENT_SCRIPT_REQUEST_TIMEOUT_MS - 1000
+                }]
+            }, (results) => {
+                const injectionError = chrome.runtime.lastError?.message;
+                if (injectionError) {
+                    console.error(`[Duolingo API] ${method} ${endpoint} page execution failed:`, injectionError);
+                    settle({ ok: false, error: `Page request failed: ${injectionError}` });
+                    return;
+                }
 
-                chrome.tabs.sendMessage(tabId, payload, (response) => {
-                    if (chrome.runtime.lastError || !response) {
-                        console.log('Content script not ready, trying to inject:', chrome.runtime.lastError?.message);
+                const response = results?.[0]?.result;
+                if (!response) {
+                    console.error(`[Duolingo API] ${method} ${endpoint} returned no result from page context`);
+                    settle({ ok: false, error: `No response from page request: ${method} ${endpoint}` });
+                    return;
+                }
 
-                        chrome.scripting.executeScript({
-                            target: { tabId },
-                            files: ['src/content.js']
-                        }, () => {
-                            if (chrome.runtime.lastError) {
-                                clearTimeout(timeout);
-                                console.log('Content script injection failed:', chrome.runtime.lastError?.message);
-                                settle({ ok: false, error: "Content script failed" });
-                                return;
-                            }
-
-                            chrome.tabs.sendMessage(tabId, payload, (retryResponse) => {
-                                clearTimeout(timeout);
-
-                                if (chrome.runtime.lastError || !retryResponse) {
-                                    console.log('Content script retry failed:', chrome.runtime.lastError?.message);
-                                    settle({ ok: false, error: "Content script failed" });
-                                } else {
-                                    console.log('Content script response received after reinjection');
-                                    settle(retryResponse);
-                                }
-                            });
-                        });
-                    } else {
-                        clearTimeout(timeout);
-                        console.log('Content script response received successfully');
-                        settle(response);
-                    }
-                });
-            } else {
-                resolve({ ok: false, error: "No Duolingo tab found" });
-            }
+                if (response.ok) {
+                    console.log(`[Duolingo API] ${method} ${endpoint} responded with HTTP ${response.status}`);
+                } else {
+                    console.error(`[Duolingo API] ${method} ${endpoint} failed:`, response.status || response.error);
+                }
+                settle(response);
+            });
         });
     });
 }
@@ -1055,13 +1083,8 @@ async function Duolingo(LESSONS, DUOLINGO_JWT, ENABLE_BONUS = false) {
         const headers = {
             "Content-Type": "application/json",
             "Authorization": `Bearer ${DUOLINGO_JWT}`,
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
             "Accept": "application/json, text/plain, */*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Referer": "https://www.duolingo.com/learn",
-            "Origin": "https://www.duolingo.com",
-            "DNT": "1",
-            "Connection": "keep-alive"
+            "Accept-Language": "en-US,en;q=0.9"
         };
 
         // Giải mã JWT để lấy user id
@@ -1070,7 +1093,7 @@ async function Duolingo(LESSONS, DUOLINGO_JWT, ENABLE_BONUS = false) {
         const sub = decodedPayload.sub;
         
         // Lấy ngôn ngữ
-        const userResult = await duolingoFetchViaContentScript(
+        const userResult = await duolingoFetchViaPage(
             `https://www.duolingo.com/2017-06-30/users/${sub}?fields=fromLanguage,learningLanguage`,
             "GET",
             headers,
@@ -1120,7 +1143,7 @@ async function Duolingo(LESSONS, DUOLINGO_JWT, ENABLE_BONUS = false) {
                     enableBonusPoints: ENABLE_BONUS
                 };
                 
-                const sessionResult = await duolingoFetchViaContentScript(
+                const sessionResult = await duolingoFetchViaPage(
                     "https://www.duolingo.com/2017-06-30/sessions",
                     "POST",
                     headers,
@@ -1149,7 +1172,7 @@ async function Duolingo(LESSONS, DUOLINGO_JWT, ENABLE_BONUS = false) {
                     shouldLearnThings: true
                 };
                 
-                const putResult = await duolingoFetchViaContentScript(
+                const putResult = await duolingoFetchViaPage(
                     `https://www.duolingo.com/2017-06-30/sessions/${session.id}`,
                     "PUT",
                     headers,
